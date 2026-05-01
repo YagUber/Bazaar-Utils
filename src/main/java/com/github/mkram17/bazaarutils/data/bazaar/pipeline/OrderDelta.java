@@ -2,6 +2,7 @@ package com.github.mkram17.bazaarutils.data.bazaar.pipeline;
 
 import com.github.mkram17.bazaarutils.data.bazaar.BazaarDataOrigin;
 import com.github.mkram17.bazaarutils.data.stored.ProfileKey;
+import com.github.mkram17.bazaarutils.data.stored.UserOrdersStorage;
 import com.github.mkram17.bazaarutils.events.bazaar.UserOrderEvent;
 import com.github.mkram17.bazaarutils.utils.bazaar.market.order.Order;
 import com.github.mkram17.bazaarutils.utils.bazaar.market.order.OrderStatus;
@@ -28,11 +29,13 @@ import java.util.UUID;
  * {@link FillInference} calls it directly for an inferred fill.
  */
 public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
-        OrderDelta.BookOnly,
         OrderDelta.Place,
         OrderDelta.Update,
         OrderDelta.Evict,
         OrderDelta.Swap {
+    /** The product ID affected by this delta. */
+    String productId();
+
     /**
      * The book mutation this delta carries. Defaults to
      * {@link BookMutation#none()}, so a commit path folding every delta's
@@ -46,10 +49,11 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
         return BookMutation.none();
     }
 
-    /** The post-transition order to retain in storage assembly, or {@code null} for book-only deltas. */
-    default @Nullable Order result() {
-        return null;
-    }
+    /** The post-transition order to retain in storage assembly. */
+    @NotNull Order result();
+
+    /** The atomic {@link UserOrdersStorage.StorageOp} persisting this delta (including slot reindexing when needed). */
+    @NotNull UserOrdersStorage.StorageOp toStorageOp();
 
     /**
      * Builds all {@link UserOrderEvent}s implied by this delta after storage settlement,
@@ -96,11 +100,6 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
         return List.copyOf(events);
     }
 
-    /**
-     * Book mutation only — no storage write, no {@link UserOrderEvent}.
-     * Used by instant deals, which consume book volume but leave no tracked order.
-     */
-    record BookOnly<O extends BazaarDataOrigin>(String productId, BookMutation<O> mutation) implements OrderDelta<O> {}
 
     /**
      * New order enters storage. Triggers reindex and {@link UserOrderEvent.Placed}.
@@ -110,6 +109,7 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
      * inferred normally.
      */
     record Place<O extends BazaarDataOrigin>(Order order, BookMutation<O> mutation) implements OrderDelta<O> {
+        @Override
         public String productId() {
             return order.productId();
         }
@@ -117,6 +117,12 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
         @Override
         public @NotNull Order result() {
             return order;
+        }
+
+        @Override
+        public @NotNull UserOrdersStorage.StorageOp toStorageOp() {
+            return UserOrdersStorage.StorageOp.add(order)
+                    .then(UserOrdersStorage.StorageOp.reindexIfOffsets(null, order));
         }
 
         @Override
@@ -151,6 +157,7 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
             Order after,
             BookMutation<O> mutation
     ) implements OrderDelta<O> {
+        @Override
         public String productId() {
             return before.productId();
         }
@@ -158,6 +165,12 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
         @Override
         public @NotNull Order result() {
             return after;
+        }
+
+        @Override
+        public @NotNull UserOrdersStorage.StorageOp toStorageOp() {
+            return UserOrdersStorage.StorageOp.replace(before, ignored -> after)
+                    .then(UserOrdersStorage.StorageOp.reindexIfOffsets(before, after));
         }
 
         /** Constructs an {@link Update} for any before/after order transition and its book mutation. */
@@ -179,9 +192,14 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
             return new Update<>(before, after, mutation);
         }
 
-        /** Convenience factory for a claim transition. Always {@link BookMutation#none()} — a claim never touches the book. */
+        /** Convenience factory for a claim transition with no book mutation. */
         public static <O extends BazaarDataOrigin> Update<O> claim(Order before, Order after) {
-            return new Update<>(before, after, BookMutation.none());
+            return claim(before, after, BookMutation.none());
+        }
+
+        /** Convenience factory for a claim transition that also carries a book mutation (e.g. simultaneous re-price). */
+        public static <O extends BazaarDataOrigin> Update<O> claim(Order before, Order after, BookMutation<O> mutation) {
+            return new Update<>(before, after, mutation);
         }
 
         /** Builds all {@link UserOrderEvent}s implied by transitioning from {@link #before()} to {@code resolved}. */
@@ -203,6 +221,7 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
      * book side was already cleared by an earlier event.
      */
     record Evict<O extends BazaarDataOrigin>(Order before, Order after, BookMutation<O> mutation) implements OrderDelta<O> {
+        @Override
         public String productId() {
             return after.productId();
         }
@@ -210,6 +229,12 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
         @Override
         public @NotNull Order result() {
             return after;
+        }
+
+        @Override
+        public @NotNull UserOrdersStorage.StorageOp toStorageOp() {
+            return UserOrdersStorage.StorageOp.replace(before, ignored -> after)
+                    .then(UserOrdersStorage.StorageOp.reindexIfOffsets(before, after));
         }
 
         /** Builds {@link UserOrderEvent.Claimed} (if claimed amount advanced) and {@link UserOrderEvent.Cancelled}. */
@@ -243,6 +268,7 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
             Order newSell,
             BookMutation<O> mutation
     ) implements OrderDelta<O> {
+        @Override
         public String productId() {
             return buyBefore.productId();
         }
@@ -250,6 +276,13 @@ public sealed interface OrderDelta<O extends BazaarDataOrigin> permits
         @Override
         public @NotNull Order result() {
             return newSell;
+        }
+
+        @Override
+        public @NotNull UserOrdersStorage.StorageOp toStorageOp() {
+            return UserOrdersStorage.StorageOp.replace(buyBefore, ignored -> buyAfter)
+                    .then(UserOrdersStorage.StorageOp.add(newSell))
+                    .then(UserOrdersStorage.StorageOp.reindex());
         }
 
         @Override

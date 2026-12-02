@@ -2,6 +2,7 @@ package com.github.mkram17.bazaarutils.data.bazaar.pipeline;
 
 import com.github.mkram17.bazaarutils.BazaarUtils;
 import com.github.mkram17.bazaarutils.data.bazaar.BazaarDataOrigin;
+import com.github.mkram17.bazaarutils.data.bazaar.audit.OrderResolutionAudit;
 import com.github.mkram17.bazaarutils.data.bazaar.book.PriceLevel;
 import com.github.mkram17.bazaarutils.data.bazaar.book.ProductData;
 import com.github.mkram17.bazaarutils.data.bazaar.pipeline.BookMutation.AttributedFills.Attribution;
@@ -48,7 +49,7 @@ public final class FillInference {
         }
     }
 
-    private record InferredFill(@NotNull Order before, int delta) {}
+    private record InferredFill(@NotNull Order before, int delta, @NotNull String branch) {}
 
     private FillInference() {}
 
@@ -238,7 +239,7 @@ public final class FillInference {
         Util.logMessage("Fill inference: level vanished @ %.4f, %d order(s), Δ%d".formatted(
                 group.price(), sorted.size(), totalRemaining));
 
-        return allocateFifo(sorted, totalRemaining, attribution);
+        return allocateFifo(sorted, totalRemaining, attribution, "level-vanished");
     }
 
     /**
@@ -273,7 +274,7 @@ public final class FillInference {
         Util.logMessage("Fill inference: level delta @ %.4f, %d order(s), Δ%d (Δ%d attributed this batch)".formatted(
                 group.price(), sorted.size(), totalDelta, attribution.volume()));
 
-        return allocateFifo(sorted, totalDelta, attribution);
+        return allocateFifo(sorted, totalDelta, attribution, "level-delta");
     }
 
     /**
@@ -286,7 +287,7 @@ public final class FillInference {
      */
     private static List<InferredFill> allocateFifo(
             @NotNull List<Order> sortedByQueue, long totalDelta,
-            @NotNull Attribution attribution) {
+            @NotNull Attribution attribution, @NotNull String baseBranch) {
         var results = new ArrayList<InferredFill>();
 
         // Unattributed orders first, in full; ones already attributed only for whatever's left over.
@@ -295,6 +296,7 @@ public final class FillInference {
 
         long remaining = totalDelta;
         for (boolean attributed : new boolean[] { false, true }) {
+            String branch = attributed ? baseBranch + ":attributed-residual" : baseBranch;
             for (Order order : passes.get(attributed)) {
                 if (remaining <= 0) break;
 
@@ -302,7 +304,7 @@ public final class FillInference {
                 int delta = (int) Math.min(remaining, canFill);
                 if (delta <= 0) continue;
 
-                results.add(new InferredFill(order, delta));
+                results.add(new InferredFill(order, delta, branch));
                 remaining -= delta;
             }
         }
@@ -359,6 +361,14 @@ public final class FillInference {
                     origin.describe(), before.filledAmount(), after.filledAmount(), delta, status, after.describe());
 
             PlayerChat.notifyAll(msg, NotificationType.ORDERDATA);
+
+            InferredFill inf = byId.get(after.id());
+            OrderResolutionAudit.record(
+                    key,
+                    FillInference.class,
+                    "Inferred fill +%dx".formatted(delta),
+                    inf.branch() + "(" + origin.sourceLabel() + ")",
+                    after.describe());
         });
 
         return Optional.of(result);

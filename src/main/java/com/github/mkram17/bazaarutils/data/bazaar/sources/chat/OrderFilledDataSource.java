@@ -90,9 +90,9 @@ public final class OrderFilledDataSource extends BUListener {
                     OrderResolutionAudit.record(
                             key,
                             OrderFilledDataSource.class,
-                            "Confirmed fill %s %s %dx".formatted(productId, transaction.getSide(), volume),
+                            "Confirmed fill %dx".formatted(volume),
                             "confirm-estimated",
-                            confirmed.describe());
+                            confirmed);
                 } else {
                     LOG.debug("Fill skipped (matching filled order already tracked): {} {} {}x", productId, transaction.getSide(), volume);
                 }
@@ -118,9 +118,9 @@ public final class OrderFilledDataSource extends BUListener {
             OrderResolutionAudit.record(
                     key,
                     OrderFilledDataSource.class,
-                    "Synthesized untracked fill %s %s %dx".formatted(productId, transaction.getSide(), volume),
+                    "Synthesized untracked fill %dx".formatted(volume),
                     "untracked-synthesis",
-                    synthesized.describe());
+                    synthesized);
 
             var placement = new OrderDelta.Place<>(synthesized, BookMutation.none());
 
@@ -148,35 +148,34 @@ public final class OrderFilledDataSource extends BUListener {
         int unaccounted = target.unfilledAmount();
         var filled = target.withConfirmedFill(unaccounted, origin);
 
-        LOG.info("Filled (Δunaccounted={}): {}", unaccounted, filled);
+        LOG.debug("Filled (Δunaccounted={}): {}", unaccounted, filled);
         OrderResolutionAudit.record(
                 key,
                 OrderFilledDataSource.class,
-                "Filled %s %s %dx".formatted(productId, transaction.getSide(), volume),
+                "Filled %dx".formatted(volume),
                 "match",
-                filled.describe());
+                filled);
 
-        if (bookDelta > 0) {
+        if (unaccounted > 0 && target.hasKnownPrice()) {
             LOG.debug("Book decrement: {} {} Δ{} @ {} (unaccounted close-out)",
-                    type, target.productId(), bookDelta,
-                    (Describable) () -> Describable.formatPrice(target.pricePerItem()));
+                    type, target.productId(), unaccounted,
+                    Describable.price(target.pricePerItem()));
         }
 
-        BookMutation<BazaarDataOrigin.OrderFilled> evict = BookMutation.evictAhead(transaction, target.pricePerItem());
-        BookMutation<BazaarDataOrigin.OrderFilled> mutation = bookDelta > 0
-                ? BookMutation.<BazaarDataOrigin.OrderFilled>filled(target.id(), transaction, target.pricePerItem(), bookDelta, filled.isFilled())
-                        .then(evict)
-                : evict;
+        BookMutation<BazaarDataOrigin.OrderFilled> mutation = target.hasKnownPrice()
+                ? BookMutation.<BazaarDataOrigin.OrderFilled>filled(target.id(), transaction, target.pricePerItem(), unaccounted, filled.isFilled())
+                        .then(BookMutation.evictAhead(transaction, target.pricePerItem()))
+                : BookMutation.none();
         var update = OrderDelta.Update.fill(target, filled, mutation);
 
         var result = OrderSettlement.commit(key, update, origin);
 
-        var resolved = Order.findById(result.ordersOrElse(key, List.of()), update.before().id())
+        var resolved = Order.findById(result.orders(), update.before().id())
                 .orElse(update.after());
 
-        update.events(resolved, key).forEach(e -> e.post(BazaarUtils.EVENT_BUS));
+        update.events(resolved, key).forEach(event -> event.post(BazaarUtils.EVENT_BUS));
 
-        if (outcome.changed() || !result.changedProducts().isEmpty()) {
+        if (result.anyChanged()) {
             new BazaarDataUpdateEvent(update.productId(), origin).post(BazaarUtils.EVENT_BUS);
         }
     }

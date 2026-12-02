@@ -394,8 +394,8 @@ public final class RenderedOrdersAPI extends BUListener implements ScreenConstra
                 Util.stripFormatCodes(ContainerManager.getTitle().orElse("")),
                 System.currentTimeMillis()));
 
-        LOG.debug("{} slots confirmed ({} parsed, {} pending requests)",
-                slotCopy.size(), parsedCopy.size(), requestCopy.size());
+        LOG.info("[{}] Orders screen [{}] — {} slot(s) confirmed ({} parsed, {} pending request(s))",
+                key.profileName(), screenId, slotCopy.size(), parsedCopy.size(), requestCopy.size());
     }
 
     /**
